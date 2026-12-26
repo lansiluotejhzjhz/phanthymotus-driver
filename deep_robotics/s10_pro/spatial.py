@@ -55,7 +55,7 @@ class S10ControlledSpatialPlugin:
         "list_tags": ([], "List current map tags with relative positions when localized."),
         "list_maps": ([], "Show map storage, saved maps and the verified active map."),
         "delete_map": (["map_name"], "Delete an inactive map and its associated tags."),
-        "navigate_to_tag": (["tag_name", "speed"], "Execute to start autonomous navigation to a named tag with obstacle avoidance."),
+        "navigate_to_tag": (["tag_name", "speed"], "Preview only: local route and first simulated velocity. Robot stays stationary."),
         "navigate_to_pose": (["x", "y", "yaw", "speed", "mode"], "Navigate autonomously to a pose with obstacle avoidance. Yaw is in radians."),
         "stop_nav": ([], "Cancel the current navigation task."),
         "get_pose": ([], "Get current map pose in meters and radians."),
@@ -667,17 +667,20 @@ class S10ControlledSpatialPlugin:
         return self._send_navigation(action, args, epoch, tags.get(name), active)
 
     def _stable_tag_start(self):
-        # Reject motion or a localization jump before handing off to native navigation.
-        first, _ = self._localization()
-        if not first:
-            return False
-        time.sleep(0.25)
-        second, _ = self._localization()
-        if not second or self.navigation.is_moving():
-            return False
-        distance = math.hypot(second["x"] - first["x"], second["y"] - first["y"])
-        turn = math.remainder(second["yaw_degrees"] - first["yaw_degrees"], 360)
-        return distance <= 0.10 and abs(turn) <= 8
+        samples = []
+        for index in range(3):
+            if index:
+                time.sleep(.25)
+            pose, _ = self._localization()
+            if not pose or self.navigation.is_moving():
+                return None
+            for prev in samples:
+                distance = math.hypot(pose["x"] - prev["x"], pose["y"] - prev["y"])
+                turn = math.remainder(pose["yaw_degrees"] - prev["yaw_degrees"], 360)
+                if distance > .05 or abs(turn) > 4:
+                    return None
+            samples.append(pose)
+        return samples[-1]
 
     def _send_navigation(self, action, args, epoch, tag, active):
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
@@ -721,15 +724,31 @@ class S10ControlledSpatialPlugin:
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "S10 supports free mode 0 only"}
             # Vendor Speed is not ordinal: 1=low, 0=normal, 2=high.
             level = 1 if speed <= 0.5 else 0 if speed < 0.7 else 2
+            if action == "navigate_to_tag":
+                level = 1
             command = dict(goal, speed=level, autonomous=True, avoid_obstacles=True, confirm=args["confirm"])
         else:
             speed = args.get("speed", 0)
             if type(speed) not in (int, float) or speed not in (0, 1, 2):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "native speed must be 0, 1 or 2"}
             command = args
-        if action == "navigate_to_tag" and not self._stable_tag_start():
-            return {"ok": False, "code": "UNSTABLE_START",
-                    "error": "Check localization and wait for the robot to stand still before retrying."}
+        if action == "navigate_to_tag":
+            start = self._stable_tag_start()
+            if not start:
+                return dict(ok=False, code="UNSTABLE_START", error="Wait for a stable stationary pose.")
+            from deep_robotics.s10_pro.tag_planner import follow
+            io = getattr(self.navigation, "tag_navigation_io", None)
+            if io is None:
+                import os
+                if os.environ.get("S10_MOTION_ENABLED") == "0":
+                    from deep_robotics.s10_pro.tag_route_preview import preview
+                    try:
+                        return preview(self, active, tag, speed)
+                    except Exception as exc:
+                        return dict(ok=False, code="PREVIEW_UNAVAILABLE", error=type(exc).__name__)
+                return dict(ok=False, code="LOCAL_NAV_IO_UNAVAILABLE")
+            target = goal["x"], goal["y"], math.radians(goal["yaw_degrees"])
+            return follow(io, active, target, speed, lambda: self._cancel_epoch != epoch)
         # A stop during map lookup or pose polling must invalidate the pending goal.
         with self._dispatch_lock:
             if self._cancel_epoch != epoch:

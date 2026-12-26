@@ -308,3 +308,22 @@ def test_mapping_tag_isolated_until_verified_save(card):
     target, maps = ctl._commit_tags.call_args.args
     assert target == "B" and maps["B"]["door"]["yaw_degrees"] == pytest.approx(90)
     assert "B1" in maps["B"] and "door" not in maps["A"]
+
+
+def test_tag_detour():
+    from deep_robotics.s10_pro.tag_planner import Tracker, clearance
+    grid = {(x,y) for x in range(-10,40) for y in range(-20,21)}
+    free = clearance(grid, [(12,0)], 5)
+    tracker = Tracker((2.5,0.,0.), .8)
+    x = y = yaw = 0.
+    for _ in range(1500):
+        state,v,w = tracker.step((x,y,yaw), free)
+        assert abs(w) <= .321 and 0 <= v <= .181
+        if state == "ARRIVED":
+            break
+        x += .1*v*math.cos(yaw)
+        y += .1*v*math.sin(yaw)
+        yaw += .1*w
+        assert (round(x*10),round(y*10)) in free
+    assert state == "ARRIVED" and math.hypot(x-2.5,y) <= .12
+    assert tracker.step((x,y,yaw), set()) == ("BLOCKED",0.,0.)
